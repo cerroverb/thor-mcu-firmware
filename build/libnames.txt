@@ -1,0 +1,14 @@
+080028d5 __main_after_scatterload
+080028e1 Reset_Handler
+080028f3 WWDGT_IRQHandler
+08002921 __aeabi_memset
+08002a53 __aeabi_uldivmod
+08002ac3 _float_epilogue
+08002b35 __scatterload
+08002b59 __aeabi_llsl
+08002b79 __aeabi_llsr
+080068a9 _printf_core
+08006cd1 _printf_post_padding
+08006cf1 _printf_pre_padding
+08006d1d _sputc
+08007068 atanhi
