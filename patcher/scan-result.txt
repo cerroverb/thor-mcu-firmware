@@ -1,4 +1,4 @@
-Overlap scan of every file in this repository, 2026-12-20.
+Overlap scan of every file in this repository, 2026-12-21.
 
 Command, run from the repository root with the stock file and Arm Compiler 6.18 (build 22) installed
 
@@ -7,9 +7,9 @@ python3 -I patcher/scan_overlap.py mcuapp_firmware.bin --lib mc_2.l --lib mc_8.l
 - Reference data. The stock mcuapp_firmware.bin (sha256 af2b2d2938cd79f2c14fc574790bb6798fcde9d18e2822e4bf0b8f4f964b9766) and the executable sections of every member of the nine microlib archives in lib/armlib of Arm Compiler 6.18. m_ps.l is included because the stock firmware uses sin, cos and atan.
 - Each file is scanned as raw bytes and as decoded hex dumps. The two deltas are also scanned as a whole and their literal data on its own.
 - Result. 0 runs of 16 or more bytes shared with the stock image or with microlib code in any file, including the literal data of both deltas.
-- 3 runs lie inside the identifier of scan-names.txt and are listed as names, not counted. processWaitingData is a stock function that the stock image also holds as a debug string. The tests call it by name, and scan-names.txt and this file name it.
+- 17 runs lie inside the identifiers of scan-names.txt and are listed as names, not counted. They are stock function and bus names that the stock image also holds as strings. The tests call processWaitingData by name, docs/ names them all and scan-names.txt lists them.
 
 What was left out of or changed in the published files to reach this result
-- The decompiled stock source, the stock files the mod changes and the test probe that copies the stock stick expressions (mod/test/stick_probe.c).
+- The decompiled stock source (docs/ describes it in words, with function names and image addresses only), the stock files the mod changes and the test probe that copies the stock stick expressions (mod/test/stick_probe.c).
 - The build time of the stock version string, everywhere. The version is written with its date apart.
-- The quoted debug texts of the stock firmware in test comments, described in words, and the test version string, replaced by a test text.
+- The quoted debug texts of the stock firmware in test comments and in docs/, described in words, and the test version string, replaced by a test text.

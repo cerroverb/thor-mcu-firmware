@@ -36,6 +36,8 @@ sudo dmesg | grep "mcu link at" | tail -n 1
 
 Flash the stock file the same way to go back. If a flash fails, the bootloader stays resident and the flash can be repeated.
 
+How the stock firmware works is described in docs/, from a matching decompile that is not published.
+
 Tested on one Thor. Use at your own risk.
 
 Thanks to AYNThorOS/thor-gamepad-mcu (BSD-3-Clause) for the recovery, link and stick math code, and portare-ch/portareos issue 447 for the update protocol notes.

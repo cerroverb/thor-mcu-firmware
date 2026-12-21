@@ -1,1 +1,6 @@
 processWaitingData
+drv_system_reset
+KTH57XXModeCOM_syn
+KTH57XXReadData_syn
+kth57cc_iic_00_left
+kth57cc_iic_01_right
