@@ -12,4 +12,4 @@ Flash steps on the Thor, 2026-12-20. Armada 20261218.f5af3ab, kernel 7.2.6. arma
 10. Normal use. The same rsinput build loaded with link_baud=1000000 and without mcu_update. Link at 1000000 baud, motion sensors present, 971 UART interrupts per second.
 
 The Thor runs step 4b since then.
-10. Step 4c (sha256 63340b66..., 22432 bytes), change 7 without the microlib 64-bit multiply and memcmp, flashed 2026-12-21. 945 to 946 reports/s over two minutes at 1000000 baud, boot_failures 0, no fault.
+11. Step 4c (sha256 63340b66..., 22432 bytes), change 7 without the microlib 64-bit multiply and memcmp, flashed 2026-12-21. 945 to 946 reports/s over two minutes at 1000000 baud, boot_failures 0, no fault.
