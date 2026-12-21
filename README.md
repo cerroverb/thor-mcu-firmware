@@ -42,4 +42,4 @@ Tested on one Thor. Use at your own risk.
 
 Thanks to AYNThorOS/thor-gamepad-mcu (BSD-3-Clause) for the recovery, link and stick math code, and portare-ch/portareos issue 447 for the update protocol notes.
 
-MIT for my own code. Ported files keep their licences (SPDX lines, mod/src/recovery/LICENSE-ThorOS). The stock firmware belongs to AYN and is not part of this repository.
+GPL-3.0-or-later for my own code, except mod/src which is MIT (mod/src/LICENSE) so it can be built into AYN's firmware. Ported files keep their licences (SPDX lines, mod/src/recovery/LICENSE-ThorOS). The stock firmware belongs to AYN and is not part of this repository.
