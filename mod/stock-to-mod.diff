@@ -1,0 +1,539 @@
+diff -ruN -x recovery -x link -x stick -x keys ../src/drivers/fputc.c src/drivers/fputc.c
+--- ../src/drivers/fputc.c	2026-12-19 09:46:11.000000000 +0000
++++ src/drivers/fputc.c	2026-12-20 05:50:14.523086552 +0000
+@@ -3,9 +3,15 @@
+ /* stdio.h of Arm Compiler holds pragmas, so FILE is declared here as stdio.h does */
+ typedef struct __FILE FILE;
+ #include "board.h"
++#include "../include/mod_config.h"
+ 
+ int fputc(int ch, FILE *f)
+ {
++#if MOD_LINK_SPEED
++    /* dropped in an interrupt: waiting for USART0 there lets USART1 overwrite unread host bytes */
++    if (__builtin_arm_rsr("ipsr"))
++        return ch;
++#endif
+     usart_data_transmit(USART0, (uint8_t)ch);
+     while (RESET == usart_flag_get(USART0, USART_FLAG_TBE))
+         ;
+diff -ruN -x recovery -x link -x stick -x keys ../src/drivers/uart1.c src/drivers/uart1.c
+--- ../src/drivers/uart1.c	2026-12-19 09:46:11.000000000 +0000
++++ src/drivers/uart1.c	2026-12-21 01:40:03.433196641 +0000
+@@ -1,5 +1,6 @@
+ /* Android link UART: USART1 of the GD32E23x (0x40004400) on PA2 TX and PA3 RX,
+    115200 baud 8N1, receive interrupt, DMA channel 3/4 interrupt enabled. */
++#include <string.h>
+ #include "board.h"
+ 
+ void uart1_config(void)
+@@ -23,8 +24,47 @@
+     DMA_Config();
+ }
+ 
++#if MOD_TX_DMA
++/* DMA restart order from tx_kick(), AYNThorOS/thor-gamepad-mcu 8b3df3f src/link.c, (c) 2026 The ThorOS Project, BSD-3-Clause */
++extern uint8_t usart1_dma_tx_buffer[USART1_DMA_TX_SIZE];
++
++static unsigned int uart1_dma_bytes_left(void)
++{
++    if (!(DMA_CH3CTL & DMA_CHXCTL_CHEN))
++        return 0;
++    return DMA_CH3CNT;
++}
++
++void uart1_tx_wait(unsigned int bytes_left)
++{
++    while (uart1_dma_bytes_left() > bytes_left)
++        ;
++}
++
++void uart1_send_frame_dma(const uint8_t *frame, uint16_t length)
++{
++    uart1_tx_wait(0);
++    memcpy(usart1_dma_tx_buffer, frame, length);
++    DMA_CH3CTL &= ~DMA_CHXCTL_CHEN;
++    DMA_INTC = DMA_FLAG_ADD(DMA_INTC_GIFC, DMA_CH3);
++    DMA_CH3MADDR = (uint32_t)usart1_dma_tx_buffer;
++    DMA_CH3CNT = length;
++    DMA_CH3CTL |= DMA_CHXCTL_CHEN;
++}
++#endif
++
++#if MOD_KEY_FAST
++int uart1_tx_idle(void)
++{
++    return uart1_dma_bytes_left() == 0;
++}
++#endif
++
+ void uart1_send_byte(uint8_t ch)
+ {
++#if MOD_TX_DMA
++    uart1_tx_wait(0);
++#endif
+     while (RESET == usart_flag_get(USART1, USART_FLAG_TBE))
+         ;
+     usart_data_transmit(USART1, ch);
+diff -ruN -x recovery -x link -x stick -x keys ../src/drivers/uart1_frame.c src/drivers/uart1_frame.c
+--- ../src/drivers/uart1_frame.c	2026-12-19 15:40:17.590655873 +0000
++++ src/drivers/uart1_frame.c	2026-12-20 05:50:02.703080292 +0000
+@@ -44,6 +44,12 @@
+     for (i = FRAME_SEQ; i < end; i++)
+         checksum ^= frame[i];
+     frame[checksum_index] = checksum;
++#if MOD_TX_DMA
++    if (checksum_index < USART1_DMA_TX_SIZE) {
++        uart1_send_frame_dma(frame, checksum_index + 1);
++        return;
++    }
++#endif
+     for (n = 0; n < (uint16_t)(checksum_index + 1); n++)
+         uart1_send_byte(frame[n]);
+ }
+diff -ruN -x recovery -x link -x stick -x keys ../src/i2c_kth/delay.c src/i2c_kth/delay.c
+--- ../src/i2c_kth/delay.c	2026-12-19 15:27:43.029672801 +0000
++++ src/i2c_kth/delay.c	2026-12-20 05:50:14.524014002 +0000
+@@ -1,6 +1,10 @@
+ /* Busy-wait delays. delay_ms assumes that mcu_time_ms wraps at 60000. */
+ #include <stdint.h>
+ #include "../include/odin3_mcu.h"
++#include "../include/mod_config.h"
++#if MOD_RECOVERY
++#include "../recovery/recovery.h"
++#endif
+ 
+ #define TICK_WRAP 60000U
+ 
+@@ -11,6 +15,10 @@
+     volatile uint32_t start = mcu_time_ms;
+ 
+     for (;;) {
++#if MOD_RECOVERY
++        /* the host's frame_rate sets this wait, so it has to feed the watchdog itself */
++        recovery_feed_watchdog();
++#endif
+         if (mcu_time_ms >= start) {
+             if (mcu_time_ms - start >= ms)
+                 break;
+diff -ruN -x recovery -x link -x stick -x keys ../src/include/mod_config.h src/include/mod_config.h
+--- ../src/include/mod_config.h	1970-01-01 00:00:00.000000000 +0000
++++ src/include/mod_config.h	2026-12-21 01:39:58.176988038 +0000
+@@ -0,0 +1,51 @@
++/* Switches of the modified firmware (mod/README.md); all off builds the stock source, mod/build.sh sets them with -D. */
++#ifndef MOD_CONFIG_H
++#define MOD_CONFIG_H
++
++/* Change 1: recovery layer (src/recovery). */
++#ifndef MOD_RECOVERY
++#define MOD_RECOVERY 0
++#endif
++
++/* Change 2: report frames sent by DMA so the stick read of the next report overlaps the send. */
++#ifndef MOD_TX_DMA
++#define MOD_TX_DMA 0
++#endif
++
++/* Change 2: bytes of the frame in flight left when joystick_process starts the stick read (Odin 3 value). */
++#ifndef MOD_TX_LEAD_BYTES
++#define MOD_TX_LEAD_BYTES 8
++#endif
++
++/* Change 2: holds the longest stock frame (sendCmdData0Buf, 65 bytes). */
++#define USART1_DMA_TX_SIZE 72
++
++/* Change 3: sub-command 0xF1 switches the USART1 rate (src/link); the image still starts at 115200. */
++#ifndef MOD_LINK_SPEED
++#define MOD_LINK_SPEED 0
++#endif
++
++/* Change 7: stick math in fixed point where its error bound proves the stock result, else the stock math (src/stick). */
++#ifndef MOD_STICK_FAST
++#define MOD_STICK_FAST 0
++#endif
++
++/* Change 8: keys sampled in SysTick, a key change sent at once in its own report frame (src/keys). */
++#ifndef MOD_KEY_FAST
++#define MOD_KEY_FAST 0
++#endif
++
++#if MOD_TX_DMA && !MOD_RECOVERY
++#error "MOD_TX_DMA needs MOD_RECOVERY: no image without the recovery layer may be flashed"
++#endif
++#if MOD_LINK_SPEED && !MOD_TX_DMA
++#error "MOD_LINK_SPEED is built on change 2 (MOD_TX_DMA): the switch waits for the DMA transmit path"
++#endif
++#if MOD_STICK_FAST && !MOD_RECOVERY
++#error "MOD_STICK_FAST needs MOD_RECOVERY: no image without the recovery layer may be flashed"
++#endif
++#if MOD_KEY_FAST && !MOD_TX_DMA
++#error "MOD_KEY_FAST is built on change 2 (MOD_TX_DMA): SysTick starts the key frame by DMA"
++#endif
++
++#endif
+diff -ruN -x recovery -x link -x stick -x keys ../src/include/odin3_mcu.h src/include/odin3_mcu.h
+--- ../src/include/odin3_mcu.h	2026-12-20 05:29:50.595348574 +0000
++++ src/include/odin3_mcu.h	2026-12-21 01:40:03.432139618 +0000
+@@ -5,6 +5,7 @@
+ 
+ #include <stddef.h>
+ #include <stdint.h>
++#include "mod_config.h"
+ 
+ /* Buttons, one bit each, 1 = pressed (read_key). Bit names are the button codes the Linux rsinput driver
+    (drivers/input/joystick/rsinput.c, keymap[]) gives to bits 0 to 15 of the first two report bytes. */
+@@ -80,6 +81,7 @@
+     int16_t left_axis[2];       /* +0x06 */
+     int16_t right_axis[2];      /* +0x0a */
+ };
++#define REPORT_LENGTH 14            /* keys, triggers, axes */
+ 
+ /* KTH577X registers used by this firmware. Names follow the use in processWriteCalibration and restore_sensor_data
+    (the datasheet was not available); every register is a 16-bit word, a read or write gives a word count. */
+@@ -159,6 +161,13 @@
+ void uart0_config(void);
+ void uart1_config(void);
+ void uart1_send_byte(uint8_t ch);
++#if MOD_TX_DMA
++void uart1_tx_wait(unsigned int bytes_left);
++void uart1_send_frame_dma(const uint8_t *frame, uint16_t length);
++#endif
++#if MOD_KEY_FAST
++int uart1_tx_idle(void);
++#endif
+ void waiting_queue_process(void);
+ void write_frame(uint8_t *frame, uint16_t checksum_index);
+ 
+diff -ruN -x recovery -x link -x stick -x keys ../src/main/dma_config.c src/main/dma_config.c
+--- ../src/main/dma_config.c	2026-12-19 15:41:03.934195031 +0000
++++ src/main/dma_config.c	2026-12-20 05:50:02.724418248 +0000
+@@ -1,8 +1,13 @@
+ #include "../drivers/gd32e23x.h"
++#include "../include/mod_config.h"
+ 
+ /* USART1 (0x40004400) DMA channels: CH3 transmit, CH4 receive (GD32E23x library calls) */
+ 
++#if MOD_TX_DMA
++uint8_t usart1_dma_tx_buffer[USART1_DMA_TX_SIZE];  /* USART1 DMA transmit buffer, used by uart1_send_frame_dma */
++#else
+ uint8_t usart1_dma_tx_buffer[32];  /* USART1 DMA transmit buffer */
++#endif
+ uint8_t usart1_dma_rx_buffer[32];  /* USART1 DMA receive buffer */
+ 
+ void DMA_Config(void)
+diff -ruN -x recovery -x link -x stick -x keys ../src/main/handlers.c src/main/handlers.c
+--- ../src/main/handlers.c	2026-12-19 09:46:11.000000000 +0000
++++ src/main/handlers.c	2026-12-20 05:50:02.730179863 +0000
+@@ -1,12 +1,16 @@
++#include "../include/mod_config.h"
++
+ void NMI_Handler(void)
+ {
+ }
+ 
++#if !MOD_RECOVERY
+ void HardFault_Handler(void)
+ {
+     while (1)
+         ;
+ }
++#endif
+ 
+ void SVC_Handler(void)
+ {
+diff -ruN -x recovery -x link -x stick -x keys ../src/main/joystick_process.c src/main/joystick_process.c
+--- ../src/main/joystick_process.c	2026-12-20 05:26:15.172202944 +0000
++++ src/main/joystick_process.c	2026-12-21 01:40:34.410914768 +0000
+@@ -1,6 +1,10 @@
+ #include "../include/odin3_mcu.h"
+-
+-#define REPORT_LENGTH 14            /* keys, triggers, axes */
++#if MOD_LINK_SPEED
++#include "../link/link_speed.h"
++#endif
++#if MOD_KEY_FAST
++#include "../keys/key_fast.h"
++#endif
+ 
+ void read_axis_data(void);
+ 
+@@ -10,13 +14,36 @@
+         return;
+     if (mcu_work_mode == WORK_MODE_UPGRADE_WAIT)
+         return;
++#if MOD_LINK_SPEED
++    /* a quiet line after the switch reply lets the host UART hand the reply over at once */
++    if (link_speed_switching())
++        return;
++#endif
++#if MOD_KEY_FAST
++    key_frame_window_open();
++#endif
++#if MOD_TX_DMA
++    /* sticks read while the end of the previous frame is on the line, keys last, right before the send */
++    uart1_tx_wait(MOD_TX_LEAD_BYTES);
++#else
+     read_key();
++#endif
+     if (debounce) {
+         read_axis_data();
+         get_left_stick(&joystick_report.record.left_axis[0], &joystick_report.record.left_axis[1]);
+         get_right_stick(&joystick_report.record.right_axis[0], &joystick_report.record.right_axis[1]);
+     }
++#if MOD_TX_DMA
++    uart1_tx_wait(0);
++#endif
++#if MOD_KEY_FAST
++    key_report_send();
++#else
++#if MOD_TX_DMA
++    read_key();
++#endif
+     sendCmdBuf(FRAME_CMD_STATUS, (const unsigned char *)&joystick_report, REPORT_LENGTH);
++#endif
+     if (frame_rate >= 1)
+         delay_ms(frame_rate);
+ }
+diff -ruN -x recovery -x link -x stick -x keys ../src/main/joystick_value.c src/main/joystick_value.c
+--- ../src/main/joystick_value.c	2026-12-20 05:23:07.139657721 +0000
++++ src/main/joystick_value.c	2026-12-20 06:09:42.821928080 +0000
+@@ -1,5 +1,9 @@
+ #include <math.h>
+ #include "../include/odin3_mcu.h"
++#include "../include/mod_config.h"
++#if MOD_STICK_FAST
++#include "../stick/stick_math.h"
++#endif
+ 
+ #define STICK_SETTLE_READS 200
+ #define STICK_FIELD_CENTER 32768    /* z field word offset */
+@@ -53,9 +57,42 @@
+     return *(volatile uint32_t *)APP_VERSION_WORD;
+ }
+ 
++#if MOD_STICK_FAST
++static struct stick_cache stick_cache_left;
++static struct stick_cache stick_cache_right;
++
++/* the stock math of get_left_stick, the fallback of stick_position */
++void stick_position_stock(const uint8_t *axis, int16_t *x, int16_t *y)
++{
++    uint16_t angle_raw = (axis[3] << 8) + axis[4];
++    int field_y = (axis[5] << 8) + axis[6];
++    int field_z = (axis[7] << 8) + axis[8];
++    float tilt = sin(atan((float)field_y / (float)(field_z - STICK_FIELD_CENTER) * STICK_TILT_GAIN));
++    double t = fabsf(tilt);
++    float angle = (float)angle_raw * 360.0f / STICK_ANGLE_FULL_SCALE / 180.0f * STICK_PI;
++    float r;
++
++    if (t < 0.3)
++        r = t * 0.3;
++    else if (t < 0.8)
++        r = (t - 0.3) * 0.7 + 0.09;
++    else
++        r = t - 0.8 + 0.44;
++    *x = -r * sin(angle) * STICK_RANGE;
++    *y = -r * cos(angle) * STICK_RANGE;
++}
++#endif
++
+ /* sensor bytes 3..8: angle word, then two field words (big endian) that give the tilt */
+ void get_left_stick(int16_t *x, int16_t *y)
+ {
++#if MOD_STICK_FAST
++    int16_t new_x;
++    int16_t new_y;
++    int16_t diff;
++
++    stick_position(axis_data_left, &stick_cache_left, &new_x, &new_y);
++#else
+     uint16_t angle_raw = (axis_data_left[3] << 8) + axis_data_left[4];
+     int field_y = (axis_data_left[5] << 8) + axis_data_left[6];
+     int field_z = (axis_data_left[7] << 8) + axis_data_left[8];
+@@ -75,6 +112,7 @@
+         r = t - 0.8 + 0.44;
+     new_x = -r * sin(angle) * STICK_RANGE;
+     new_y = -r * cos(angle) * STICK_RANGE;
++#endif
+ 
+     diff = hold_left_x - new_x;
+     if (diff > debounce || diff < -debounce || hold_left_y_updates < STICK_SETTLE_READS) {
+@@ -94,6 +132,13 @@
+ 
+ void get_right_stick(int16_t *x, int16_t *y)
+ {
++#if MOD_STICK_FAST
++    int16_t new_x;
++    int16_t new_y;
++    int16_t diff;
++
++    stick_position(axis_data_right, &stick_cache_right, &new_x, &new_y);
++#else
+     uint16_t angle_raw = (axis_data_right[3] << 8) + axis_data_right[4];
+     int field_y = (axis_data_right[5] << 8) + axis_data_right[6];
+     int field_z = (axis_data_right[7] << 8) + axis_data_right[8];
+@@ -113,6 +158,7 @@
+         r = t - 0.8 + 0.44;
+     new_x = -r * sin(angle) * STICK_RANGE;
+     new_y = -r * cos(angle) * STICK_RANGE;
++#endif
+ 
+     diff = hold_right_x - new_x;
+     if (diff > debounce || diff < -debounce || hold_right_y_updates < STICK_SETTLE_READS) {
+diff -ruN -x recovery -x link -x stick -x keys ../src/main/main.c src/main/main.c
+--- ../src/main/main.c	2026-12-20 05:32:38.077827926 +0000
++++ src/main/main.c	2026-12-20 05:50:21.343694784 +0000
+@@ -1,5 +1,11 @@
+ #include "../drivers/gd32e23x.h"
+ #include "../include/odin3_mcu.h"
++#if MOD_RECOVERY
++#include "../recovery/recovery.h"
++#endif
++#if MOD_LINK_SPEED
++#include "../link/link_speed.h"
++#endif
+ 
+ char mcu_fw_version[48];
+ 
+@@ -32,6 +38,12 @@
+     while (!Timer_GetFlag(TIME_FLAG_10))
+         ;
+     while (1) {
++#if MOD_RECOVERY
++        recovery_poll();
++#endif
++#if MOD_LINK_SPEED
++        link_speed_poll();
++#endif
+         if (frame_rate >= 0)
+             joystick_process();
+         waiting_queue_process();
+diff -ruN -x recovery -x link -x stick -x keys ../src/main/systick.c src/main/systick.c
+--- ../src/main/systick.c	2026-12-19 15:27:43.028780404 +0000
++++ src/main/systick.c	2026-12-21 01:40:34.410213245 +0000
+@@ -1,5 +1,8 @@
+ #include <stdint.h>
+ #include "../include/odin3_mcu.h"
++#if MOD_KEY_FAST
++#include "../keys/key_fast.h"
++#endif
+ 
+ #define MCU_TICKS_WRAP 60000
+ #define TICKS_PER_MS 10             /* SysTick runs at 10 kHz (systick_init) */
+@@ -22,4 +25,7 @@
+         if (mcu_time_ms == 0xFFFFFFFFu)
+             mcu_time_ms = 0;
+     }
++#if MOD_KEY_FAST
++    key_tick();
++#endif
+ }
+diff -ruN -x recovery -x link -x stick -x keys ../src/protocol/protocol.h src/protocol/protocol.h
+--- ../src/protocol/protocol.h	2026-12-19 15:43:01.200136805 +0000
++++ src/protocol/protocol.h	2026-12-20 05:50:14.524396325 +0000
+@@ -1,7 +1,13 @@
+ #include <string.h>
+ #include "../include/odin3_mcu.h"
++#include "../include/mod_config.h"
+ 
++#if MOD_LINK_SPEED
++/* no log in USART1_IRQHandler: formatting a line outlasts several received bytes, which USART1 then overwrites */
++#define LOGE(fmt, ...) do { if (!__builtin_arm_rsr("ipsr")) { printf("E:%s(%d) " fmt, __func__, __LINE__, ##__VA_ARGS__); printf("\r\n"); } } while (0)
++#else
+ #define LOGE(fmt, ...) do { printf("E:%s(%d) " fmt, __func__, __LINE__, ##__VA_ARGS__); printf("\r\n"); } while (0)
++#endif
+ 
+ #define RX_DATA_MAX 280
+ #define SEND_PAYLOAD_MAX 56
+diff -ruN -x recovery -x link -x stick -x keys ../src/protocol/systick.c src/protocol/systick.c
+--- ../src/protocol/systick.c	2026-12-19 15:34:15.689104319 +0000
++++ src/protocol/systick.c	2026-12-21 01:58:32.722909156 +0000
+@@ -7,7 +7,11 @@
+ #define SYSTICK_LOAD_RELOAD_MSK 0x00FFFFFFu
+ #define SYSTICK_CTRL_CLKSOURCE_TICKINT_ENABLE 7u     /* CMSIS SysTick_CTRL_CLKSOURCE_Msk | TICKINT_Msk | ENABLE_Msk */
+ #define SYSTICK_PRIORITY_CONFIG 3u                  /* (1 << __NVIC_PRIO_BITS) - 1, as CMSIS SysTick_Config sets it */
++#if MOD_KEY_FAST
++#define SYSTICK_PRIORITY 1u                         /* below USART1: a key frame sent from SysTick must not hold up a received byte */
++#else
+ #define SYSTICK_PRIORITY 0u
++#endif
+ 
+ #include "../include/odin3_mcu.h"
+ 
+diff -ruN -x recovery -x link -x stick -x keys ../src/protocol/usart_it.c src/protocol/usart_it.c
+--- ../src/protocol/usart_it.c	2026-12-19 15:45:14.035888949 +0000
++++ src/protocol/usart_it.c	2026-12-20 05:50:02.741416909 +0000
+@@ -1,5 +1,12 @@
+ #include "../drivers/gd32e23x.h"
+ #include "../include/odin3_mcu.h"
++#include "../include/mod_config.h"
++#if MOD_RECOVERY
++#include "../recovery/recovery.h"
++#endif
++#if MOD_LINK_SPEED
++#include "../link/link_speed.h"
++#endif
+ 
+ #define ASCII_MASK 0x7f
+ 
+@@ -18,6 +25,17 @@
+ 
+ void USART1_IRQHandler(void)
+ {
+-    if (usart_flag_get(USART1, USART_FLAG_RBNE))
+-        McuProtocolMain(usart_data_receive(USART1));
++    if (usart_flag_get(USART1, USART_FLAG_RBNE)) {
++        unsigned char byte;
++
++#if MOD_LINK_SPEED
++        link_speed_line_check();
++#endif
++        byte = usart_data_receive(USART1);
++
++#if MOD_RECOVERY
++        recovery_rx_byte(byte);
++#endif
++        McuProtocolMain(byte);
++    }
+ }
+diff -ruN -x recovery -x link -x stick -x keys ../src/startup/startup_gd32e23x.s src/startup/startup_gd32e23x.s
+--- ../src/startup/startup_gd32e23x.s	2026-12-19 09:42:31.000000000 +0000
++++ src/startup/startup_gd32e23x.s	2026-12-20 05:50:14.524822968 +0000
+@@ -38,7 +38,12 @@
+ ;   <o> Stack Size (in Bytes) <0x0-0xFFFFFFFF:8>
+ ; </h>
+ 
++; mod/build.sh shrinks the stack by what the mod adds to RW and ZI data, so the initial SP stays 0x20001000
++                IF      :DEF:MOD_STACK_SIZE
++Stack_Size      EQU     MOD_STACK_SIZE
++                ELSE
+ Stack_Size      EQU     0x00000800
++                ENDIF
+ 
+                 AREA    STACK, NOINIT, READWRITE, ALIGN=3
+ Stack_Mem       SPACE   Stack_Size
+@@ -129,6 +134,11 @@
+                 EXPORT  Reset_Handler                     [WEAK]
+                 IMPORT  SystemInit
+                 IMPORT  __main
++                IF      :DEF:MOD_RECOVERY
++                IMPORT  recovery_reset_entry
++                LDR     R0, =recovery_reset_entry
++                BLX     R0
++                ENDIF
+                 LDR     R0, =SystemInit
+                 BLX     R0
+                 LDR     R0, =__main
+@@ -223,7 +233,12 @@
+ I2C0_ER_IRQHandler
+ I2C1_ER_IRQHandler
+ 
++                IF      :DEF:MOD_RECOVERY
++                LDR     R0, =HardFault_Handler
++                BX      R0
++                ELSE
+                 B       .
++                ENDIF
+                 ENDP
+ 
+                 ALIGN

@@ -1,4 +1,4 @@
-/* Switches of the modified firmware (mod/README.md), all off builds the stock source, mod/build.sh sets them with -D. */
+/* Switches of the modified firmware (mod/README.md); all off builds the stock source, mod/build.sh sets them with -D. */
 #ifndef MOD_CONFIG_H
 #define MOD_CONFIG_H
 
@@ -20,7 +20,7 @@
 /* Change 2: holds the longest stock frame (sendCmdData0Buf, 65 bytes). */
 #define USART1_DMA_TX_SIZE 72
 
-/* Change 3: sub-command 0xF1 switches the USART1 rate (src/link), the image still starts at 115200. */
+/* Change 3: sub-command 0xF1 switches the USART1 rate (src/link); the image still starts at 115200. */
 #ifndef MOD_LINK_SPEED
 #define MOD_LINK_SPEED 0
 #endif
@@ -28,6 +28,11 @@
 /* Change 7: stick math in fixed point where its error bound proves the stock result, else the stock math (src/stick). */
 #ifndef MOD_STICK_FAST
 #define MOD_STICK_FAST 0
+#endif
+
+/* Change 8: keys sampled in SysTick, a key change sent at once in its own report frame (src/keys). */
+#ifndef MOD_KEY_FAST
+#define MOD_KEY_FAST 0
 #endif
 
 #if MOD_TX_DMA && !MOD_RECOVERY
@@ -38,6 +43,9 @@
 #endif
 #if MOD_STICK_FAST && !MOD_RECOVERY
 #error "MOD_STICK_FAST needs MOD_RECOVERY: no image without the recovery layer may be flashed"
+#endif
+#if MOD_KEY_FAST && !MOD_TX_DMA
+#error "MOD_KEY_FAST is built on change 2 (MOD_TX_DMA): SysTick starts the key frame by DMA"
 #endif
 
 #endif

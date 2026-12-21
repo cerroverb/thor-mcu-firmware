@@ -1,6 +1,6 @@
 AYN Thor controller MCU application firmware, how it works (state 2026-12-21)
 
-This describes the stock application image mcuapp_firmware.bin of the Thor (19376 bytes, linked at 0x08002800, version 09.001.01 of 2025-09-05, sha256 af2b2d2938cd79f2c14fc574790bb6798fcde9d18e2822e4bf0b8f4f964b9766) as reconstructed in a matching decompile, which is not published. build/link.sh rebuilds a byte-identical image from that source (docs/BUILD.md). Addresses are image addresses. Every statement comes from the code or from a measurement on the Thor unless it ends with "(inference)". The measurements are in docs/device-tests.
+This describes the stock application image mcuapp_firmware.bin of the Thor (19376 bytes, linked at 0x08002800, version 09.001.01 of 2025-09-05, sha256 af2b2d2938cd79f2c14fc574790bb6798fcde9d18e2822e4bf0b8f4f964b9766) as reconstructed in the matching decompile in src/ build/link.sh rebuilds a byte-identical image from that source (docs/BUILD.md). Addresses are image addresses. Every statement comes from the code or from a measurement on the Thor unless it ends with "(inference)". The measurements are in docs/device-tests.
 
 Chip and image
 

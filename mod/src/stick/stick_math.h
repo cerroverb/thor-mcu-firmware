@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
-/* isqrt and the quarter-wave table from AYNThorOS/thor-gamepad-mcu 8b3df3f src/stickmath.c, (c) 2026 The ThorOS Project, see ../recovery/LICENSE-ThorOS */
+/* isqrt and the quarter-wave table from AYNThorOS/thor-gamepad-mcu 8b3df3f src/stickmath.c; (c) 2026 The ThorOS Project, see ../recovery/LICENSE-ThorOS */
 #ifndef STICK_MATH_H
 #define STICK_MATH_H
 

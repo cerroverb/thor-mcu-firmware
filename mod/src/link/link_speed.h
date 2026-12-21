@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
-/* Ported from AYNThorOS/thor-gamepad-mcu 8b3df3f src/cmd.c baud_poll(), src/link.c link_set_baud(), docs/PROTOCOL.md SET_BAUD, (c) 2026 The ThorOS Project, see ../recovery/LICENSE-ThorOS */
+/* Ported from AYNThorOS/thor-gamepad-mcu 8b3df3f src/cmd.c baud_poll(), src/link.c link_set_baud(), docs/PROTOCOL.md SET_BAUD; (c) 2026 The ThorOS Project, see ../recovery/LICENSE-ThorOS */
 #ifndef LINK_SPEED_H
 #define LINK_SPEED_H
 

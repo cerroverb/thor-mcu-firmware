@@ -6,7 +6,7 @@ python3 -I patcher/scan_overlap.py mcuapp_firmware.bin --lib mc_2.l --lib mc_8.l
 
 - Reference data. The stock mcuapp_firmware.bin (sha256 af2b2d2938cd79f2c14fc574790bb6798fcde9d18e2822e4bf0b8f4f964b9766) and the executable sections of every member of the nine microlib archives in lib/armlib of Arm Compiler 6.18. m_ps.l is included because the stock firmware uses sin, cos and atan.
 - Each file is scanned as raw bytes and as decoded hex dumps. The two deltas are also scanned as a whole and their literal data on its own.
-- Result. 0 runs of 16 or more bytes shared with the stock image or with microlib code in any file, including the literal data of both deltas.
+- Result for the deltas. 0 runs of 16 or more bytes shared with the stock image or with microlib code in the literal data of all three deltas, so the patcher only carries the mod's own bytes. The decompiled source in src/ and mod/src is published on purpose (it rebuilds the stock image), the stock image itself is not.
 - 17 runs lie inside the identifiers of scan-names.txt and are listed as names, not counted. They are stock function and bus names that the stock image also holds as strings. The tests call processWaitingData by name, docs/ names them all and scan-names.txt lists them.
 
 What was left out of or changed in the published files to reach this result

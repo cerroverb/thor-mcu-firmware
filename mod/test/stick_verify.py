@@ -1,7 +1,12 @@
-"""Stick math verification of change 7 (MOD_STICK_FAST) against the stock get_left_stick and the error bounds.
+"""Stick math verification (change 7, MOD_STICK_FAST), from mod/: python3 -I test/stick_verify.py [random samples]
 
-    python3 -I test/stick_verify.py [random samples]    (from mod/, after build.sh)
-
+1. new_x/new_y of the stock get_left_stick (work/baseline, the image byte-identical to the stock firmware) in Unicorn
+   for edge cases, a grid, sweeps of every angle and every field_y, and random samples; the same inputs through
+   get_left_stick of the stick image (cache cleared, so the math runs) and through the plain ThorOS-style candidate
+   (test/stick_host.c). Outputs are read before the debounce hold (hold_left_y_updates kept at 0).
+2. The bound of src/stick/stick_math.c: stock sin/cos (test/stick_probe.c) against stick_angle_q30 for all 65536 angles,
+   stick_radius_q30 against the exact curve for all 2^32 field pairs (host), the stock radius against the exact curve
+   on samples, then BOUND_RADIUS_Q30 and BOUND_ANGLE_Q30 checked against what those give.
 Exit status 1 when a check fails.
 """
 import ctypes
@@ -28,7 +33,8 @@ STACK = SRAM_BASE + 0x1E00
 FIELD_CENTER = 32768
 RANGE = 2400
 Q30 = float(1 << 30)
-# stock radius error bound, derived in mod/README.md (change 7)
+# stock radius error, mod/README.md: two float roundings of the atan argument through sin(atan()) (slope at most
+# 0.3849), the float tilt and the float r (half an ulp below 1 each), microlib atan and sin (assumed below 1e-12)
 STOCK_RADIUS_BOUND = 0.3849 * (2.0 ** -23) * (1 + 2.0 ** -20) + 2 * 2.0 ** -25 + 1e-12
 
 
@@ -247,7 +253,7 @@ def main():
     print("  stock r against the exact curve, %d samples: at most %.3e (bound %.3e)"
           % (len(tilt_inputs), stock_radius, STOCK_RADIUS_BOUND))
     check(stock_radius <= STOCK_RADIUS_BOUND, "stock radius error within the analytic bound")
-    # the floors of the fixed-point and the bound product, two double roundings of the stock product
+    # floors of the fixed-point product (2400) and of the bound product (1), two double roundings of the stock product
     need_radius = math.ceil(RANGE * (STOCK_RADIUS_BOUND + (fast_radius + 1) / Q30) * Q30) + RANGE + 2
     need_angle = math.ceil(RANGE * fast_angle * Q30) + 1
     have_radius, have_angle = source_bound("BOUND_RADIUS_Q30"), source_bound("BOUND_ANGLE_Q30")

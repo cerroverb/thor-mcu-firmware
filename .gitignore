@@ -2,16 +2,6 @@ WORKLOG.md
 .claude/
 upstream/
 *.bin
-/src/
-mod/src/*
-!mod/src/LICENSE
-!mod/src/include/
-mod/src/include/*
-!mod/src/include/mod_config.h
-!mod/src/link/
-!mod/src/recovery/
-!mod/src/stick/
-mod/test/stick_probe.c
 mod/work/
 mod/out/
 build/obj/

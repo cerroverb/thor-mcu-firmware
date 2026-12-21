@@ -1,11 +1,21 @@
-"""Off-device tests of the modified Thor firmware in the Unicorn emulator, adapted from cerroverb/odin3-controller-mod
-mod/test/run_tests.py.
+"""Off-device tests of the modified Thor firmware in the Unicorn emulator, adapted from the Odin 3 decompile, mod/test.
+Usage, from mod/: python3 -I test/run_tests.py
 
-    python3 -I test/run_tests.py    (from mod/, after build.sh)
-
+1. Unit tests: test/unit_tests.c (legacy decoder, boot record), built with the firmware's compiler, run here.
+2. Image tests on out/*.bin with the symbols of work/*/thor.map. Peripherals are plain memory plus the few
+   behaviours the code waits on (clock ready bits, USART flags and line errors, flash page erase, DMA
+   completion, an instruction-count time base where a test asks for it) and a pin-level model of the two
+   KTH57XX stick sensors on their bit-banged I2C buses (I2cSensor). The reset run stops at joystick_init and
+   interrupts are run by calling their handlers.
+3. Report path: instruction counts of one Thor report (stick read, double sin/atan stick math) and of the
+   interrupt handlers, turned into a report rate estimate with the cycles per instruction calibrated on the
+   measured stock Thor rate.
+4. Stick read in real time: the bus phases of the stock read, the margins any faster read is held to.
 Exit status 1 when a check fails.
 """
+import bisect
 import os
+import random
 import re
 import struct
 import subprocess
@@ -38,10 +48,16 @@ USART0_TDATA, USART1_INTC, USART1_BAUD = 0x40013828, 0x40004420, 0x4000440C
 STOCK_BAUD = 625        # USART BAUD value for 115200 at 72 MHz
 USART_TBE, USART_TC, USART_RBNE, USART_FERR = 1 << 7, 1 << 6, 1 << 5, 1 << 1
 GPIOA_CTL, GPIOA_ISTAT, GPIOA_BOP, GPIOA_BC = 0x48000000, 0x48000010, 0x48000018, 0x48000028
+GPIOB_ISTAT = 0x48000410
+# Change 8: port (0 A, 1 B) and pin of report key bits 0 to 15, as read_key reads them
+KEY_PINS = ((0, 9), (0, 10), (1, 2), (0, 8), (0, 15), (1, 3), (0, 11), (0, 12),
+            (0, 7), (1, 1), (1, 5), (1, 8), (0, 13), (0, 14), (1, 4), (1, 7))
+KEY_PINS_A = sum(1 << pin for port, pin in KEY_PINS if port == 0)
 TIMER2_DMAINTEN, TIMER2_INTF = 0x4000040C, 0x40000410
 DMA_CH3CTL, DMA_CH3CNT, DMA_CH3MADDR = 0x40020044, 0x40020048, 0x40020050
-NVIC_ISER, SCB_AIRCR = 0xE000E100, 0xE000ED0C
+NVIC_ISER, NVIC_IPR, SCB_AIRCR, SCB_SHPR3 = 0xE000E100, 0xE000E400, 0xE000ED0C, 0xE000ED20
 USART1_IRQ = 28
+SYSTICK_EXCEPTION = 15
 PORRSTF, FWDGTRSTF = 1 << 27, 1 << 29
 
 checks = 0
@@ -68,13 +84,16 @@ def read_symbols(map_path, sizes=None):
 
 
 class I2cSensor:
-    """One KTH57XX at pin level on a bit-banged bus, logging every transaction it sees."""
+    """One KTH57XX on one bit-banged bus, at pin level: START and STOP, address and data bytes on SCL rising
+    edges, its own acknowledge and read data driven from SCL falling edges. Everything it sees is logged, so
+    two images can be compared by the transactions on the wire."""
 
     def __init__(self, read_data, nack_byte=None, ready_us=0.0):
         self.read_data = list(read_data)
-        # the received byte value it does not acknowledge, a value because a STOP lies between command and read
+        # received byte it does not acknowledge; a value, because a STOP lies between the command and the read
         self.nack_byte = nack_byte
-        # from the end of the read address acknowledge, SDA stays low and SCL edges are not counted until then
+        # time after the falling edge that ends its read address acknowledge before it shifts out the first
+        # byte; SCL edges before that are not counted and SDA stays low
         self.ready_us = ready_us
         self.busy_until = None
         self.t = 0.0
@@ -89,6 +108,7 @@ class I2cSensor:
         self.shift = 0
 
     def poll(self, t):
+        """The first byte of a read is ready ready_us after the acknowledge of the read address."""
         self.t = t
         if self.state == "busy" and t >= self.busy_until:
             self.state, self.out = "read", self.read_data.pop(0) if self.read_data else 0xFF
@@ -164,12 +184,23 @@ I2C_PINS = ((0, 1), (4, 5))
 
 
 class Line:
-    """Real-time model of USART1, its DMA channel and USART0, without the TIMER2, ADC and SysTick interrupts."""
+    """Real-time model of the host link for Mcu, in instructions executed (cycles_per_insn at 72 MHz). Host bytes
+    arrive at their line times and raise the USART1 interrupt. USART1 keeps only the newest unread byte, as with
+    usart_overrun_disable in uart1_config (RM: the new byte overwrites the unread one, no ORERR). DMA channel 3
+    hands USART1 one byte per character time, TBE and TC follow the transmission, and the TC clear in INTC works.
+    USART0 (debug output of printf) takes one character per character time at 115200. mcu_time_ms counts real
+    milliseconds. With systick, SysTick_Handler runs every 100 us instead and keeps mcu_time_ms itself. Not
+    modelled: the TIMER2 and ADC interrupts (about a fifth of the CPU, so the firmware runs a little faster here
+    than on the device)."""
 
-    def __init__(self, cycles_per_insn):
+    def __init__(self, cycles_per_insn, systick=False):
         self.insns_per_cycle = 1.0 / cycles_per_insn
         self.ms_insns = 72000 * self.insns_per_cycle
         self.next_ms = self.ms_insns
+        self.systick_insns = CORE_HZ / SYSTICK_HZ * self.insns_per_cycle if systick else None
+        self.next_systick = self.systick_insns
+        self.systick_due = False
+        self.systick_longest = 0    # instructions of the longest SysTick_Handler run
         self.host = deque()         # (arrival time, byte) of bytes the host sent
         self.rdata = None           # unread byte in USART1 RDATA
         self.overwritten = 0        # received bytes lost because the next one arrived before RDATA was read
@@ -179,8 +210,11 @@ class Line:
         self.debug_tbe_at = self.debug_free_at = 0.0
         self.debug = bytearray()
         self.sent = []              # (start time, frame) of every DMA transfer
-        self.in_irq = False
-        self.irq_due = False
+        self.sent_from = []         # handler that started each of them, or "main"
+        self.dma_busy_starts = 0    # DMA started while the frame before still had bytes to fetch
+        self.dma_busy_writes = 0    # DMA buffer written while a transfer still had bytes to fetch
+        self.in_irq = []            # handlers running, the preempted ones first
+        self.stopping = False
 
     def char_insns(self, baud):
         return 10 * baud * self.insns_per_cycle
@@ -238,7 +272,8 @@ class Mcu:
         self.sym = read_symbols(map_path, self.size)
         self.uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
         self.uc.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M0)
-        # page 0 takes the store the stock SystemInit makes through the address held in VTOR
+        # page 0: the stock SystemInit writes 0x08000000 to the address held in VTOR (nvic_vector_table_set,
+        # src/main/NOTES.md), which is 0 here
         for base, size in MEMORY_MAP:
             self.uc.mem_map(base, size)
         self.uc.mem_write(FLASH_BASE, b"\xfe\xe7" * ((INFO_PAGE - FLASH_BASE) // 2))  # bootloader: "b ."
@@ -264,12 +299,15 @@ class Mcu:
         self.cpi = None              # cycles per instruction of the real-time model (pin times), None = off
         self.rise_us = 0.0           # SDA rise time through the pull-up after the last driver lets go
         self.released_at = [None, None]
+        self.keys_model = False      # key pins driven from key_schedule instead of the plain GPIO registers
+        self.key_schedule = [(0, 0, 0)]  # (time in self.now, port A pins pressed, port B pins pressed), sorted
         self.uc.hook_add(UC_HOOK_CODE, self._code)
         self.uc.hook_add(UC_HOOK_MEM_READ, self._read)
         self.uc.hook_add(UC_HOOK_MEM_WRITE, self._write)
         self.primask_insn = self._find_primask_clear()
 
     def _find_primask_clear(self):
+        """Address of "msr primask, r0" (f380 8810) in main."""
         main = self.sym["main"] & ~1
         pos = self.image.find(b"\x80\xf3\x10\x88", main - APP_BASE, main - APP_BASE + 120)
         return APP_BASE + pos if pos >= 0 else None
@@ -296,32 +334,61 @@ class Mcu:
     def _line_tick(self, uc):
         line = self.line
         self.now += 1
-        if self.now >= line.next_ms:
+        if line.systick_insns:
+            if self.now >= line.next_systick:
+                line.next_systick += line.systick_insns
+                line.systick_due = True
+        elif self.now >= line.next_ms:
             line.next_ms += line.ms_insns
             self.w32(self.sym["mcu_time_ms"], self.u32(self.sym["mcu_time_ms"]) + 1)
-        if not line.in_irq and not line.irq_due and line.rx_ready(self.now) and \
-                uc.reg_read(UC_ARM_REG_PRIMASK) == 0:
-            line.irq_due = True
+        if line.stopping or uc.reg_read(UC_ARM_REG_PRIMASK):
+            return
+        if not line.in_irq and (line.systick_due or line.rx_ready(self.now)) or \
+                line.in_irq == ["SysTick_Handler"] and line.rx_ready(self.now) and self._usart1_preempts_systick():
+            line.stopping = True
             uc.emu_stop()
 
-    def _line_irq(self):
-        """USART1 interrupt between two instructions: entry with IPSR set, the handler, return."""
+    def _usart1_preempts_systick(self):
+        """NVIC priority of USART1 (IPR byte) more urgent than the SysTick priority in SHPR3."""
+        return self.uc.mem_read(NVIC_IPR + USART1_IRQ, 1)[0] >> 6 < self.u32(SCB_SHPR3) >> 30
+
+    def _line_irq(self, handler, exception):
+        """One interrupt between two instructions: entry with IPSR set, the handler, return."""
         line = self.line
         ctx = self.uc.context_save()
-        line.in_irq = True
-        self.uc.reg_write(UC_ARM_REG_IPSR, 16 + USART1_IRQ)
+        line.in_irq.append(handler)
+        start = self.now
+        self.uc.reg_write(UC_ARM_REG_IPSR, exception)
         self.uc.reg_write(UC_ARM_REG_SP, (self.uc.reg_read(UC_ARM_REG_SP) - 64) & ~7)
         self.uc.reg_write(UC_ARM_REG_LR, RETURN_MAGIC | 1)
-        self.uc.emu_start(self.sym["USART1_IRQHandler"] | 1, RETURN_MAGIC, count=2000000)
-        if self.uc.reg_read(UC_ARM_REG_PC) != RETURN_MAGIC:
-            raise RuntimeError("USART1_IRQHandler did not return")
+        self._line_run(handler, 2000000)
         self.uc.context_restore(ctx)
-        line.in_irq = line.irq_due = False
+        line.in_irq.pop()
+        if handler == "SysTick_Handler":
+            line.systick_longest = max(line.systick_longest, self.now - start)
+
+    def _line_irqs(self):
+        """The interrupts due, SysTick first (lower exception number at the same priority), tail-chained. Inside
+        SysTick only USART1, when its priority preempts."""
+        line = self.line
+        line.stopping = False
+        while True:
+            if line.systick_due and not line.in_irq:
+                line.systick_due = False
+                self._line_irq("SysTick_Handler", SYSTICK_EXCEPTION)
+            elif line.rx_ready(self.now):
+                self._line_irq("USART1_IRQHandler", 16 + USART1_IRQ)
+            else:
+                break
 
     def line_call(self, name, sp, limit=20000000):
         """Calls name with the Line model running: the USART1 interrupt comes whenever a byte is due."""
         self.uc.reg_write(UC_ARM_REG_SP, sp)
         self.uc.reg_write(UC_ARM_REG_LR, RETURN_MAGIC | 1)
+        self._line_run(name, limit)
+
+    def _line_run(self, name, limit):
+        """Runs name from its start to RETURN_MAGIC, taking the interrupts that come due on the way."""
         pc = self.sym[name] | 1
         start = self.now
         while True:
@@ -329,9 +396,9 @@ class Mcu:
             pc = self.uc.reg_read(UC_ARM_REG_PC)
             if pc == RETURN_MAGIC:
                 return
-            if not self.line.irq_due or self.now - start >= limit:
+            if not self.line.stopping or self.now - start >= limit:
                 raise RuntimeError("%s did not return (pc 0x%08x)" % (name, pc))
-            self._line_irq()
+            self._line_irqs()
             pc |= 1
 
     def now_us(self):
@@ -379,8 +446,16 @@ class Mcu:
                 sensor.update(scl, sda, t)
         self._track_release(ctl, t)
 
+    def keys_at(self):
+        """Port A and port B key pins pressed (held low) at self.now."""
+        i = bisect.bisect_right(self.key_schedule, (self.now, 1 << 32, 1 << 32)) - 1
+        return self.key_schedule[i][1:]
+
     def _read(self, uc, access, address, size, value, user):
         if self.line and self._line_read(address):
+            return
+        if self.keys_model and address == GPIOB_ISTAT:
+            self.w32(address, 0xFFFF & ~self.keys_at()[1])
             return
         if address == RCU_CTL0:
             self.w32(address, self.u32(address) | (1 << 1) | (1 << 17) | (1 << 25))
@@ -411,7 +486,11 @@ class Mcu:
                 if sda_level and t - self.released_at[bus] < self.rise_us:
                     sda_level = 0       # still rising through the pull-up
                 v = (v & ~(1 << sda)) | (sda_level << sda)
+            if self.keys_model:
+                v = (v | KEY_PINS_A) & ~self.keys_at()[0]
             self.w32(address, v)
+        elif address == GPIOA_ISTAT and self.keys_model:
+            self.w32(address, 0xFFFF & ~self.keys_at()[0])
         elif address == DMA_CH3CNT and self.dma_left_reads:
             self.dma_left_reads -= 1
             self.w32(address, self.dma_left_reads)
@@ -448,8 +527,11 @@ class Mcu:
             count = self.u32(DMA_CH3CNT)
             frame = bytes(self.uc.mem_read(self.u32(DMA_CH3MADDR), count))
             self.dma_frames.append(frame)
+            if line.dma_left(now, baud):
+                line.dma_busy_starts += 1
             line.tx_begin(now, count, baud)
             line.sent.append((line.tx_start, frame))
+            line.sent_from.append(line.in_irq[-1] if line.in_irq else "main")
         elif address == USART1_BAUD:
             self.event("baud", value)
         else:
@@ -457,6 +539,9 @@ class Mcu:
         return True
 
     def _write(self, uc, access, address, size, value, user):
+        if self.line and 0 <= address - self.sym["usart1_dma_tx_buffer"] < self.size["usart1_dma_tx_buffer"] and \
+                self.line.dma_left(self.now, self.u32(USART1_BAUD)):
+            self.line.dma_busy_writes += 1
         if self.line and self._line_write(address, value):
             return
         if address == RCU_RSTSCK and value & (1 << 24):
@@ -569,7 +654,8 @@ def frame(seq, cmd, data):
 
 
 def test_image(name, sources, defines, entry, keep=()):
-    """Sources built with the firmware's compiler and microlib, loaded in a Unicorn with flash and SRAM only."""
+    """sources built with the firmware's compiler and microlib at the application address, loaded in a bare Unicorn
+    (flash and SRAM only). Returns the Uc and the symbols."""
     work = os.path.join(MOD, "work", name)
     os.makedirs(work, exist_ok=True)
     objs = []
@@ -768,7 +854,7 @@ def wire_frames(mcu, snap, sp, use_dma):
         mcu.call("sendCmdBuf", 2, report, length, sp=sp)
         out.append(mcu.dma_frames[0] if use_dma else bytes(mcu.tx))
     mcu.restore(snap)
-    mcu.uc.mem_write(mcu.sym["mcu_fw_version"], b"V10.09.001.01 emulator test\x00")
+    mcu.uc.mem_write(mcu.sym["mcu_fw_version"], b"V10.09.001.01 2025-09-05 10:35:50\x00")
     mcu.call("processWaitingData", 0x02, sp=sp)
     out.append(mcu.dma_frames[0] if use_dma else bytes(mcu.tx))
     return out
@@ -851,7 +937,8 @@ def report_sent(mcu, sp):
 
 
 def check_quiet_switch(mcu, snap, sp):
-    """No report between the switch reply and the host's first frame at the new rate, reports after it."""
+    """No report between the switch reply and the host's first frame at the new rate (the Thor's UART hands
+    a reply over only after an idle gap), reports again after the confirmation and after the fallback."""
     _, t0 = link_switch(mcu, snap, sp, 1000000)
     state = mcu.snapshot()
     check(not report_sent(mcu, sp), "no report while the switch waits for the host")
@@ -937,7 +1024,8 @@ def test_link_speed(mcu, snap, sp, label):
     check(len(mcu.dma_frames) == 1 and bauds(mcu) == [], "reply never completes: no switch")
 
 
-# synthetic samples that sweep tilt and angle, because the soft-float trig cost depends on them
+# KTH57XX answers of one sample: status, T, angle word, field y word, field z word (big endian). Synthetic values that
+# sweep the tilt (atan argument 0 to about 6) and the angle, because the soft-float trig cost depends on its input.
 def sensor_sample(angle, field_y, field_z):
     return [0x00, 0x12, 0x34] + list(struct.pack(">HHH", angle, field_y, field_z))
 
@@ -946,7 +1034,7 @@ STICK_SAMPLES = [sensor_sample(a, y, z) for a, y, z in
                  ((0x0000, 0x0000, 0x9000), (0x1234, 0x0100, 0x9000), (0x4000, 0x0800, 0x9000), (0x8000, 0x1000, 0x9000),
                   (0xA000, 0x2000, 0x8800), (0xC000, 0x3000, 0x8400), (0xE000, 0x7000, 0x8200), (0xFFF0, 0x7FFF, 0x8100))]
 I2C_LEFT, I2C_RIGHT = STICK_SAMPLES[1], STICK_SAMPLES[2]
-# the real rest bytes of the Thor sensors are not known
+# Sticks at rest: small tilt at angles spread over the turn (the real rest bytes of the Thor sensors are not known).
 STICK_STILL = [sensor_sample(0x0800 + k * 0x1F3B, 0x0080, 0x9000) for k in range(8)]
 
 
@@ -961,7 +1049,9 @@ def main_loop_insns(mcu, sp):
     return total
 
 
-# set_parameter and the 1000000 request back to back, as armada-rsinput patch 1326 sends them
+# What the driver (patch 1326) sent on the Ultra on 2026-12-20 (docs/device-tests/2026-12-20-step3-linkspeed-dmesg.txt):
+# set_parameter (debounce 6, report period 0, sequence 1, not in the byte log because the link speed step had not
+# taken the link yet) and right behind it the link speed request for 1000000, byte for byte from the log.
 DRIVER_SET_PAR = frame(1, 0x01, [0x05, 0x01] + list(struct.pack(">ii", 6, 0)))
 DRIVER_LINK_REQUEST = bytes.fromhex("a5d35a3d02010500f140420f00fa")
 STREAM_MS = 10          # reports stream this long before the host sends
@@ -969,9 +1059,11 @@ REPLY_WINDOW_MS = 100   # MCU_LINK_REPLY_TIMEOUT_MS of the driver
 
 
 def report_setup(mcu):
-    """Reset, sensor address A1 = A0 = 0 and the driver's set_parameter."""
+    """After reset, the sensor address KTH57XXInitial sets (A1 = A0 = 0) and set_parameter (debounce 6, report period
+    0) as the driver sends it."""
     mcu.power_on()
     mcu.run_reset()
+    mcu.keys_model = True
     sp = mcu.uc.reg_read(UC_ARM_REG_SP) - 64
     mcu.uc.mem_write(mcu.sym["chip_addr"], bytes([0x68 << 1]))
     mcu.irq_bytes(DRIVER_SET_PAR, sp)
@@ -1043,7 +1135,10 @@ def test_stick_read_transactions(base, variants):
         print("  %s: %d instructions in every image" % (label, stock[3]))
 
 
-# the stock read works on the Thor, so its bus phases are ones the Thor sensors accept
+# Stick read in real time (Mcu.cpi): instruction times without interrupts (they only lengthen phases), a pull-up rise
+# time on SDA, and a sensor that needs ready_us after the acknowledge of its read address before it shifts out its
+# first byte (what broke the Odin 3 step 4, the Odin 3 decompile, mod/README.md). The stock read works on the Thor
+# (docs/device-tests/2026-12-20-thor-stock-report-rate.md), so its phases are ones the Thor sensors accept.
 STICK_DATA = (bytes(I2C_LEFT), bytes(I2C_RIGHT))
 
 
@@ -1072,7 +1167,8 @@ def clock_kind(read, index):
 
 
 def bus_phases(events, bus):
-    """Phases of one bus in us by kind: SCL high and low per clock kind, START hold, STOP setup, bus free time."""
+    """Phases of one bus in us by kind: SCL high and the SCL low before it per clock kind (the low before the first
+    bit of a byte is the wait after the acknowledge before it), START hold, STOP setup and the bus free time."""
     phases = {}
 
     def note(kind, us):
@@ -1131,7 +1227,8 @@ def bisect_limit(reads_right, hi):
 
 
 def tolerances(mcu, cpi):
-    """Largest sensor ready time and largest SDA rise time at which the image still reads the sensor bytes."""
+    """Largest sensor ready time (SDA rise 0) and largest SDA rise time (sensor ready at once) at which the image
+    still reads the sensor bytes."""
     ready = bisect_limit(lambda t: stick_read_real_time(mcu, cpi, t)[0] == STICK_DATA, 60.0)
     rise = bisect_limit(lambda t: stick_read_real_time(mcu, cpi, 0.0, rise_us=t)[0] == STICK_DATA, 10.0)
     return ready, rise
@@ -1145,7 +1242,8 @@ def shortest_phases(events):
 
 
 def test_stick_read_real_time(cpis, base, variants):
-    """The stock read's bus phases on the Thor, unchanged in every mod image."""
+    """The stock read's bus phases on the Thor (the margins every faster read is held to) and that no mod image
+    changes them."""
     print("stick read in real time (no interrupts, SDA rise 0, sensor ready at once): bus phases of the stock read")
     for label, cpi in cpis:
         data, events = stick_read_real_time(base, cpi, 0.0)
@@ -1172,7 +1270,8 @@ def test_stick_read_real_time(cpis, base, variants):
 
 
 def irq_insns(mcu):
-    """Instructions per call of TIMER2, ADC end of conversion (mean over 128 samples) and SysTick."""
+    """Instructions per call of the handlers that run all the time: TIMER2 (ADC trigger), ADC end of
+    conversion (mean over the 128-sample cycle) and SysTick."""
     mcu.power_on()
     mcu.run_reset()
     sp = mcu.uc.reg_read(UC_ARM_REG_SP) - 64
@@ -1184,21 +1283,29 @@ def irq_insns(mcu):
     for _ in range(128):
         mcu.call("ADC_CMP_IRQHandler", sp=sp)
         adc += mcu.count
-    mcu.call("SysTick_Handler", sp=sp)
-    return timer2, adc / 128.0, mcu.count
+    for _ in range(2 * KEY_LOCK_SAMPLES + 4):     # change 8 takes the reset pin levels as a key change first
+        mcu.call("SysTick_Handler", sp=sp)
+    systick = 0
+    for _ in range(2):
+        mcu.call("SysTick_Handler", sp=sp)
+        systick += mcu.count
+    return timer2, adc / 128.0, systick / 2.0
 
 
+# TIMER2 update 72 MHz / (prescaler + 1) / (period + 1) as timer_config sets it, at most one ADC scan per 53 us, SysTick
+# 10 kHz, Cortex-M0 exception entry and return 16 cycles each (the Odin 3 decompile, mod, same handlers on the Thor).
 CORE_HZ = 72e6
-ADC_SCAN_S = 53e-6               # at most one ADC scan per 53 us
+ADC_SCAN_S = 53e-6
 SYSTICK_HZ = 10000.0
 TIMER2_PSC, TIMER2_CAR = 0x40000428, 0x4000042C
-IRQ_OVERHEAD_CYCLES = 32         # Cortex-M0 exception entry and return, 16 cycles each
-# docs/device-tests/2026-12-20-thor-stock-report-rate.md, sticks assumed at rest
+IRQ_OVERHEAD_CYCLES = 32
+# Stock Thor report rate with the driver's report_rate counter at 115200: 214, 215, 215 per second
+# (docs/device-tests/2026-12-20-thor-stock-report-rate.md). Assumed with the sticks at rest (STICK_STILL).
 DEVICE_RATE_STOCK = 215.0
 MATCH_115200 = 0.03     # the calibrated model must give the measured stock rate within 3 %
-# cross-check, the Odin 3 calibration (cerroverb/odin3-controller-mod mod/README.md)
+# Odin 3 calibration on three Ultra rates at 115200 (the Odin 3 decompile, mod/README.md, Report rate), as a cross-check.
 ODIN3_CPI = 1.78
-# the stock 1 s debug line on USART0, about 31 characters, polled
+# The 1 s debug line "E:main(134) C<ms> S1 D6 F1" and CR LF on USART0, about 31 characters, polled, kept in every image.
 DEBUG_LINE_S = 31 * 10 / 115200.0
 FRAME_BYTES = 23
 LEAD_BYTES = 8          # MOD_TX_LEAD_BYTES
@@ -1222,14 +1329,15 @@ def cpu_time(insns, cpi, load):
 
 
 def report_period(rate, jp_s, rest_s, lead_bytes):
-    """Report gap when the stick read starts with lead_bytes of the previous DMA frame left."""
+    """Report gap with the frame sent by DMA: the stick read starts when lead_bytes of the previous frame are
+    left, or when the rest of the loop is done, and the next frame starts after it."""
     byte_s = 10.0 / rate
     line_s = 23 * byte_s
     return max(line_s, max(rest_s, line_s - lead_bytes * byte_s) + jp_s)
 
 
 def stock_rate(jp, rest, cpi, load):
-    """Stock write_frame polls TBE, so 21 of the 23 bytes add line time to the CPU work."""
+    """Stock path: write_frame polls TBE, so 21 of the 23 bytes at 115200 add line time to the CPU work."""
     return (1 - DEBUG_LINE_S) / (cpu_time(jp + rest, cpi, load) + 21 * 10 / 115200.0)
 
 
@@ -1251,7 +1359,8 @@ def solve_cpi(rate_of_cpi, target):
 
 
 class ReportPath:
-    """Instruction counts of one image for the report rate estimate."""
+    """Instruction counts of one image for the report rate estimate: reports with moving sticks (STICK_SAMPLES) and
+    with sticks at rest (STICK_STILL), the rest of the loop pass, and a report with unchanged sensor bytes."""
 
     def __init__(self, name, mcu, path):
         self.name, self.path = name, path      # path: "polled" (stock write_frame), "dma" (change 2), "link" (change 3)
@@ -1273,10 +1382,13 @@ class ReportPath:
 
 
 def test_report_timing(base, mods):
-    """Same report frame and sensor transactions in every image, and the report rate estimate per image."""
+    """One Thor report: the same frame and sensor transactions from the stock and each mod image, instruction counts
+    of the report and of its parts, the cycles per instruction calibrated on the measured stock rate, and the report
+    rate estimate per image. Change 7 (step 4) must give the stock frame."""
     print("report path timing (instruction counts, calibrated on the measured stock rate)")
     irqs = irq_insns(base)
     rates = irq_rates(mods[0][1])
+    row_irqs = [irqs] + [irq_insns(mcu) for _, mcu, _ in mods]
     rows = [ReportPath("stock", base, "polled")] + [ReportPath(name, mcu, path) for name, mcu, path in mods]
     stock = rows[0]
     for row in rows[1:]:
@@ -1293,8 +1405,9 @@ def test_report_timing(base, mods):
     check(log[:3] == [("start",), ("byte", 0xD0, "ack"), ("byte", 0x4F, "ack")] and ("byte", 0xD1, "ack") in log
           and sum(1 for e in log if e[0] == "read") == 9,
           "stick sample: command 0x4F to 0xD0, then 9 bytes read from 0xD1 (%s)" % log[:5])
-    print("  interrupts: TIMER2 %d, ADC %.0f (mean of 128), SysTick %d instructions; TIMER2 %.0f/s, ADC %.0f/s"
-          % (irqs[0], irqs[1], irqs[2], rates[0], rates[1]))
+    print("  interrupts: TIMER2 %d, ADC %.0f (mean of 128), SysTick %.1f instructions (%s with the image's own "
+          "SysTick); TIMER2 %.0f/s, ADC %.0f/s" % (irqs[0], irqs[1], irqs[2], ", ".join(
+              "%s %.1f" % (row.name, r[2]) for row, r in zip(rows[1:], row_irqs[1:])), rates[0], rates[1]))
 
     def stock_still(cpi):
         return stock.per_second(stock.mean(stock.still), cpi, irq_load(cpi, irqs, rates))
@@ -1309,7 +1422,8 @@ def test_report_timing(base, mods):
           % (cpi, DEVICE_RATE_STOCK, load * 100, ODIN3_CPI, stock_still(ODIN3_CPI),
              stock.per_second(stock.mean(stock.moving), cpi, load)))
     names = ("joystick_process", "read_axis_data", "get_left_stick", "get_right_stick")
-    for row in rows:
+    for row, r in zip(rows, row_irqs):
+        row_load = irq_load(cpi, r, rates)
         print("  %s: rest of the loop pass %d instructions, report with unchanged sensor bytes %d" % (row.name, row.rest,
                                                                                                     row.unchanged))
         for kind, parts in (("moving", row.moving), ("still", row.still)):
@@ -1318,10 +1432,10 @@ def test_report_timing(base, mods):
                 print("    %-6s %-16s %6d to %6d, mean %7.0f instructions, %4.0f to %4.0f us"
                       % (kind, n, lo, hi, row.mean(parts, n), lo * cpi / 72, hi * cpi / 72))
         for baud in (115200, 460800, 1000000) if row.path == "link" else (115200,):
-            moving = row.per_second(row.mean(row.moving), cpi, load, baud)
-            slowest = row.per_second(max(p["joystick_process"] for p in row.moving), cpi, load, baud)
-            still = row.per_second(row.mean(row.still), cpi, load, baud)
-            unchanged = row.per_second(row.unchanged, cpi, load, baud)
+            moving = row.per_second(row.mean(row.moving), cpi, row_load, baud)
+            slowest = row.per_second(max(p["joystick_process"] for p in row.moving), cpi, row_load, baud)
+            still = row.per_second(row.mean(row.still), cpi, row_load, baud)
+            unchanged = row.per_second(row.unchanged, cpi, row_load, baud)
             print("    %7d: moving %4.0f/s (slowest sample %4.0f/s), still %4.0f/s, unchanged sensor bytes %4.0f/s"
                   % (baud, moving, slowest, still, unchanged))
     check(rows[-1].mean(rows[-1].moving) < stock.mean(stock.moving) / 2,
@@ -1336,7 +1450,8 @@ def main_loop_pass(mcu, sp):
 
 
 def stream_and_send(mcu, cpi, host_bytes):
-    """Returns the link speed reply (or None) and the ms from the first host byte to the BAUD write."""
+    """Reports streaming by DMA at 115200, then host_bytes on the line at 115200. Returns the link speed reply
+    (or None) and the time from the first host byte to the BAUD write, in ms."""
     sp = report_setup(mcu)
     mcu.sensors_attach((I2cSensor(I2C_LEFT * 10000), I2cSensor(I2C_RIGHT * 10000)))
     mcu.line, mcu.now, mcu.events = Line(cpi), 0, []
@@ -1375,7 +1490,8 @@ def test_link_request_while_streaming(label, image, mapf, cpi):
 
 
 def test_adc_trigger_and_debug_line(images):
-    """Every image keeps the interrupt load and the debug output of the calibration."""
+    """Every image keeps the stock TIMER2 period (an ADC trigger every 11 us), the 1 s debug line and the acknowledge
+    debug line, so the interrupt load and the debug time of the calibration are the same in every image."""
     print("ADC trigger period, the 1 s debug line and the acknowledge debug line, kept in every image")
     for name, image, mapf in images:
         mcu = Mcu(image, mapf)
@@ -1385,15 +1501,322 @@ def test_adc_trigger_and_debug_line(images):
         psc, car = mcu.u32(TIMER2_PSC), mcu.u32(TIMER2_CAR)
         check(psc == 71 and car == 10, "%s: TIMER2 prescaler %d, period %d, an ADC trigger every %d us"
               % (name, psc, car, car + 1))
-        check(b"C%d S%d D%d F%d" in mcu.image and b"getack error" in mcu.image,
+        check(b"C%d S%d D%d F%d" in mcu.image and b"iic getack error" in mcu.image,
               "%s: 1 s debug line and acknowledge debug line kept" % name)
+
+
+# Change 8 (MOD_KEY_FAST): keys sampled on every second SysTick tick, eager debounce, the key frame sent from SysTick
+KEY_LOCK_SAMPLES = 25
+KEY_LOCK_US = KEY_LOCK_SAMPLES * 200
+FAST_BAUD = LINK_RATES[1000000]
+KEY_GAP_MS = (6.0, 9.0)     # between the edges of the latency runs, longer than the 5 ms lock
+LATENCY_EDGES = 80
+# worst press to line of change 8: a sample period, a tick, the frame in flight and the key frame (us)
+KEY_WORST_US = 200 + 100 + 2 * 230 + 40
+STORM_KEYS = (0, 2, 7, 11)  # dpad up (PA9), dpad left (PB2), south (PA12), start (PB8)
+STORM_MS = 80.0
+BOUNCE_MS = 4.5             # longest contact bounce of the storm, inside the lock
+EDGE_GAP_MS = (5.4, 12.0)   # first contacts of two edges of one key: the lock and a sample apart, at least
+
+
+def key_pins(bits):
+    """Port A and port B pin masks of the report key bits."""
+    pressed = [0, 0]
+    for bit in range(16):
+        if bits >> bit & 1:
+            port, pin = KEY_PINS[bit]
+            pressed[port] |= 1 << pin
+    return tuple(pressed)
+
+
+def frame_keys(f):
+    return f[8] | f[9] << 8
+
+
+def test_key_sampling(base, mcu):
+    """SysTick_Handler called directly: the key map against the stock read_key, the eager debounce, and when SysTick
+    sends a key frame."""
+    print("change 8: key sampling, debounce and the key frame in SysTick")
+    for m in (base, mcu):
+        m.power_on()
+        m.run_reset()
+    sp_base, sp = base.uc.reg_read(UC_ARM_REG_SP) - 64, mcu.uc.reg_read(UC_ARM_REG_SP) - 64
+    check(mcu._usart1_preempts_systick() and not base._usart1_preempts_systick(),
+          "SysTick below USART1 in priority (stock: the same), so a key frame never holds up a received byte")
+    snap = mcu.snapshot()
+    debounced = mcu.sym["keys_debounced"]
+
+    def keys():
+        return struct.unpack("<H", mcu.uc.mem_read(debounced, 2))[0]
+
+    def sample(bits, ticks=2):
+        mcu.key_schedule = [(0,) + key_pins(bits)]
+        for _ in range(ticks):
+            mcu.call("SysTick_Handler", sp=sp)
+
+    def fresh():
+        mcu.restore(snap)
+        mcu.keys_model = True
+        sample(0, 2 * KEY_LOCK_SAMPLES + 4)
+
+    same = True
+    for bit in range(16):
+        base.keys_model = True
+        base.key_schedule = [(0,) + key_pins(1 << bit)]
+        base.call("read_key", sp=sp_base)
+        stock = struct.unpack("<H", base.uc.mem_read(base.sym["joystick_report"], 2))[0]
+        fresh()
+        sample(1 << bit)
+        same &= stock == 1 << bit and keys() == stock
+    check(same, "every key pin gives the report bit of the stock read_key")
+    fresh()
+    sample(0xFFFF)
+    check(keys() == 0xFFFF, "all 16 keys at once")
+
+    fresh()
+    sample(1, ticks=1)
+    first = keys()
+    sample(1, ticks=1)
+    check(first == 0 and keys() == 1, "a sample on every second tick, a press taken on its first sample")
+    held = True
+    for n in range(KEY_LOCK_SAMPLES):
+        sample(n & 1)           # bounce on every sample of the lock
+        held &= keys() == 1
+    check(held, "bounce inside the %d-sample lock ignored" % KEY_LOCK_SAMPLES)
+    sample(0)
+    check(keys() == 0, "release taken on the first sample after the lock")
+    fresh()
+    sample(1)
+    sample(1 | 4)
+    check(keys() == 5, "a second key inside the first key's lock is taken at once")
+    for _ in range(KEY_LOCK_SAMPLES - 1):
+        sample(4)
+    still = keys()
+    sample(4)
+    check(still == 5 and keys() == 4, "the lock is per key: the first key's release after its own lock")
+
+    fresh()
+    report = mcu.sym["joystick_report"]
+    mcu.uc.mem_write(report, bytes(range(0x30, 0x30 + 14)))
+    mcu.call("key_frame_window_open", sp=sp)
+    mcu.call("key_report_send", sp=sp)
+    main = mcu.dma_frames[-1]
+    check(main == frame(main[4], 0x02, bytes(2) + bytes(range(0x32, 0x30 + 14))),
+          "main report: stock frame, debounced keys, joystick_report sticks and triggers: %s" % main.hex())
+    mcu.dma_frames = []
+    sample(0x8001)
+    check(not mcu.dma_frames, "no key frame while the main loop has the window closed")
+    mcu.call("key_frame_window_open", sp=sp)
+    mcu.w32(DMA_CH3CTL, mcu.u32(DMA_CH3CTL) | 1)
+    mcu.w32(DMA_CH3CNT, 5)
+    sample(0x8001, 1)
+    check(not mcu.dma_frames, "no key frame while the DMA still has bytes of a frame")
+    mcu.w32(DMA_CH3CNT, 0)
+    sample(0x8001, 1)
+    key = mcu.dma_frames[-1] if mcu.dma_frames else b""
+    check(len(mcu.dma_frames) == 1 and key == frame((main[4] % 255) + 1, 0x02, b"\x01\x80" + main[10:22]),
+          "key frame on the next tick: next sequence number, new keys, last sticks, checksum: %s" % key.hex())
+    sample(0x8001, 4)
+    check(len(mcu.dma_frames) == 1, "one key frame per change")
+    mcu.uc.mem_write(mcu.sym["uart_frame_mute"], b"\x01")
+    sample(0x8003, 4)
+    check(len(mcu.dma_frames) == 1, "no key frame while the host muted the link")
+
+
+def run_keys(image, mapf, cpi, still, schedule, host=(), tail_ms=3.0):
+    """Reports streaming at 1000000 with SysTick running and the key pins following schedule, until tail_ms after
+    its last edge."""
+    mcu = Mcu(image, mapf)
+    sp = report_setup(mcu)
+    mcu.w32(USART1_BAUD, FAST_BAUD)
+    line = Line(cpi, systick=True)
+    reports = int(schedule[-1][0] / line.ms_insns + tail_ms) * 2 + 20
+    if still:
+        data = (STICK_STILL[0] * reports, STICK_STILL[1] * reports)
+    else:
+        data = tuple(sum((STICK_SAMPLES[(i + k) % 8] for i in range(reports)), []) for k in (0, 1))
+    mcu.sensors_attach(tuple(I2cSensor(d) for d in data))
+    mcu.line, mcu.now, mcu.events = line, 0, []
+    mcu.key_schedule = schedule
+    for t, data in host:
+        line.host_send(t, data, FAST_BAUD)
+    end = schedule[-1][0] + tail_ms * line.ms_insns
+    while mcu.now < end:
+        main_loop_pass(mcu, sp)
+    return mcu
+
+
+def latency_schedule(ms_insns, seed):
+    """Press and release of one random key, edges KEY_GAP_MS apart at random times."""
+    rng = random.Random(seed)
+    t, schedule, edges = 3.0, [(0, 0, 0)], []
+    for n in range(LATENCY_EDGES):
+        t += rng.uniform(*KEY_GAP_MS)
+        bit = rng.randrange(16) if n % 2 == 0 else edges[-1][1]
+        value = 1 - n % 2
+        schedule.append((t * ms_insns,) + key_pins(value << bit))
+        edges.append((t * ms_insns, bit, value))
+    return schedule, edges
+
+
+def edge_latencies(mcu, edges):
+    """Per edge, the time from the pin change to the last byte of the first report frame that carries it, and the
+    number of later frames before the next edge that show the old state again."""
+    line = mcu.line
+    char = line.char_insns(FAST_BAUD)
+    frames = [(t0, f) for t0, f in line.sent if f[5] == 0x02]
+    out, repeats = [], 0
+    for (t, bit, value), nxt in zip(edges, [e[0] for e in edges[1:]] + [float("inf")]):
+        hit = None
+        for t0, f in frames:
+            if t0 < t:
+                continue
+            if t0 >= nxt:
+                break
+            k = frame_keys(f) >> bit & 1
+            if hit is None and k == value:
+                hit = t0 + len(f) * char
+            elif hit is not None and k != value:
+                repeats += 1
+        out.append(None if hit is None else (hit - t) / line.insns_per_cycle / 72.0)
+    return out, repeats
+
+
+def main_rate(mcu):
+    """Report frames of the main loop per second, from the first to the last."""
+    line = mcu.line
+    starts = [t for (t, f), src in zip(line.sent, line.sent_from) if f[5] == 0x02 and src == "main"]
+    return (len(starts) - 1) / ((starts[-1] - starts[0]) / line.insns_per_cycle / CORE_HZ)
+
+
+def stream_ok(line):
+    """Every frame on the line well formed, sequence numbers in order, SysTick frames carry the last sticks."""
+    bad, prev_seq, prev_report = [], None, None
+    for (t, f), src in zip(line.sent, line.sent_from):
+        x = 0
+        for b in f[4:-1]:
+            x ^= b
+        if f[:4] != b"\xa5\xd3\x5a\x3d" or len(f) != (f[6] | f[7] << 8) + 9 or x != f[-1]:
+            bad.append(("frame", f.hex()))
+        if prev_seq is not None and f[4] != prev_seq % 255 + 1:
+            bad.append(("seq", prev_seq, f[4]))
+        prev_seq = f[4]
+        if src == "SysTick_Handler" and (f[5] != 0x02 or prev_report is None or f[10:22] != prev_report[10:22]
+                                         or frame_keys(f) == frame_keys(prev_report)):
+            bad.append(("key frame", f.hex()))
+        if f[5] == 0x02:
+            prev_report = f
+    return bad
+
+
+def us(values):
+    v = sorted(values)
+    return "min %.0f, median %.0f, max %.0f, mean %.0f us" % (v[0], v[len(v) // 2], v[-1], sum(v) / len(v))
+
+
+def test_key_latency(cpi, old, new):
+    """Pin change to the last byte of the report that carries it, at 1000000 with SysTick running, for random edge
+    times, step 4 (keys read right before each report) against step 5 (change 8)."""
+    print("change 8: key latency at 1000000, %.2f cycles per instruction (SysTick modelled, TIMER2 and ADC not)" % cpi)
+    for still in (False, True):
+        results = {}
+        for label, image, mapf in (old, new):
+            ms_insns = Line(cpi).ms_insns
+            schedule, edges = latency_schedule(ms_insns, 8 + still)
+            mcu = run_keys(image, mapf, cpi, still, schedule)
+            lat, repeats = edge_latencies(mcu, edges)
+            got = [v for v in lat if v is not None]
+            results[label] = got
+            line = mcu.line
+            check(len(got) == len(edges) and repeats == 0, "%s, sticks %s: every edge reported once (%d of %d, %d "
+                  "repeats)" % (label, "still" if still else "moving", len(got), len(edges), repeats))
+            check(line.dma_busy_starts == 0 and line.dma_busy_writes == 0 and not stream_ok(line),
+                  "%s: frames whole and in sequence, no DMA start or buffer write while a frame is fetched" % label)
+            print("  sticks %s, %s: %d edges, press to line %s; reports %.0f/s from the main loop, %d key frames, "
+                  "longest SysTick %.1f us" % ("still" if still else "moving", label, len(got), us(got), main_rate(mcu),
+                                              line.sent_from.count("SysTick_Handler"),
+                                              line.systick_longest / line.insns_per_cycle / 72.0))
+        a, b = results[old[0]], results[new[0]]
+        check(max(b) < KEY_WORST_US and sum(b) / len(b) < sum(a) / len(a), "%s: worst press to line below %d us, "
+              "mean below %s (%.0f us, mean %.0f against %.0f us)" % (new[0], KEY_WORST_US, old[0], max(b),
+                                                                    sum(b) / len(b), sum(a) / len(a)))
+
+
+def storm_schedule(ms_insns, seed):
+    """STORM_KEYS pressed and released at random, each edge with up to BOUNCE_MS of contact bounce, presses shorter
+    than the lock among them, overlapping between keys."""
+    rng = random.Random(seed)
+    changes, presses = [], {}
+    for bit in STORM_KEYS:
+        t = 3.0 + rng.uniform(0, 2)
+        presses[bit] = 0
+        while t < STORM_MS:
+            for value in (1, 0):
+                bounce = rng.uniform(0, BOUNCE_MS) if rng.random() < 0.7 else 0.0
+                toggles = sorted(rng.uniform(0, bounce) for _ in range(2 * rng.randrange(4) if bounce else 0))
+                changes.append((t, bit, value))
+                for n, dt in enumerate(toggles):
+                    changes.append((t + dt, bit, value if n % 2 else 1 - value))
+                presses[bit] += value
+                t += rng.uniform(*EDGE_GAP_MS)
+    changes.sort(key=lambda c: c[0])
+    state, schedule = 0, [(0, 0, 0)]
+    for t, bit, value in changes:
+        state = state & ~(1 << bit) | value << bit
+        schedule.append((t * ms_insns,) + key_pins(state))
+    return schedule, presses
+
+
+def key_transitions(line, bit):
+    n, last = 0, 0
+    for _, f in line.sent:
+        if f[5] == 0x02:
+            k = frame_keys(f) >> bit & 1
+            n += k != last
+            last = k
+    return n
+
+
+def test_key_storm(cpi, old, new):
+    """Four keys bouncing and overlapping for STORM_MS, the host sending a version request every 5 ms at 1000000."""
+    print("change 8: back-to-back key edges with contact bounce, host requests at 1000000")
+    ms_insns = Line(cpi).ms_insns
+    schedule, presses = storm_schedule(ms_insns, 21)
+    host = [((5.0 + 5 * n) * ms_insns, frame(n + 1, 0x01, [0x02])) for n in range(int(STORM_MS / 5) - 1)]
+    print("  %d pin changes, %d presses" % (len(schedule) - 1, sum(presses.values())))
+    for label, image, mapf in (old, new):
+        for still in (False, True):
+            quiet = run_keys(image, mapf, cpi, still, [(0, 0, 0), (STORM_MS * ms_insns, 0, 0)])
+            mcu = run_keys(image, mapf, cpi, still, schedule, host, tail_ms=2 * KEY_LOCK_US / 1000.0)
+            line = mcu.line
+            flips = {bit: key_transitions(line, bit) for bit in STORM_KEYS}
+            replies = sum(1 for _, f in line.sent if f[5] == 0x01 and f[8] == 0x02)
+            bad = stream_ok(line)
+            print("  %s, sticks %s: %d frames (%d from SysTick), reported key changes %s for %s expected, %d version "
+                  "replies, %d host bytes overwritten, main loop reports %.0f/s (%.0f/s without key changes), longest "
+                  "SysTick %.1f us" % (label, "still" if still else "moving", len(line.sent),
+                                       line.sent_from.count("SysTick_Handler"), [flips[b] for b in STORM_KEYS],
+                                       [2 * presses[b] for b in STORM_KEYS], replies, line.overwritten,
+                                       main_rate(mcu), main_rate(quiet), line.systick_longest / line.insns_per_cycle / 72))
+            check(not bad and line.dma_busy_starts == 0 and line.dma_busy_writes == 0,
+                  "%s: every frame whole, sequence numbers in order, key frames with the last sticks, no DMA start or "
+                  "buffer write while a frame is fetched (%s)" % (label, bad[:3]))
+            check(line.overwritten == 0 and replies == len(host), "%s: no host byte lost, %d of %d requests answered"
+                  % (label, replies, len(host)))
+            if label == new[0]:
+                check(all(flips[b] == 2 * presses[b] for b in STORM_KEYS),
+                      "%s: each press and each release reported exactly once despite the bounce" % label)
+                busy = line.sent_from.count("SysTick_Handler") * FRAME_BYTES * line.char_insns(FAST_BAUD) / mcu.now
+                check(main_rate(mcu) > main_rate(quiet) * (1 - busy - 0.01), "%s: the key frames take no more "
+                      "from the main loop reports than their own line time (%.1f %%)" % (label, busy * 100))
 
 
 def main():
     run_unit_tests("changes 1 and 2", [])
     run_unit_tests("change 3", ["-DMOD_RECOVERY=1", "-DMOD_TX_DMA=1", "-DMOD_LINK_SPEED=1"])
     images = [(name, MOD + "/out/thor-mod-%s.bin" % name, MOD + "/work/%s/thor.map" % name)
-              for name in ("recovery", "recovery-txdma", "recovery-txdma-link", "recovery-txdma-link-stick")]
+              for name in ("recovery", "recovery-txdma", "recovery-txdma-link", "recovery-txdma-link-stick",
+                           "recovery-txdma-link-stick-keys")]
     for name, image, mapf in images:
         mcu = Mcu(image, mapf)
         test_reset_path(mcu, name)
@@ -1411,18 +1834,23 @@ def main():
         return Mcu(*baseline), [(name, Mcu(image, mapf)) for name, image, mapf in images]
 
     base, mods = fresh()
-    test_tx_dma(base, mods[1:])
+    test_tx_dma(base, mods[1:-1])
     test_adc_trigger_and_debug_line([("baseline",) + baseline] + images)
     base, mods = fresh()
     test_stick_read_transactions(base, mods)
     base, mods = fresh()
     cpi = test_report_timing(base, [("step %d %s" % (step, name), mcu, path) for step, (name, mcu), path in
-                                    zip((1, 2, 3, 4), mods, ("polled", "dma", "link", "link"))])
+                                    zip((1, 2, 3, 4, 5), mods, ("polled", "dma", "link", "link", "link"))])
     base, mods = fresh()
     test_stick_read_real_time((("calibrated", cpi), ("Odin 3 calibration", ODIN3_CPI)), base, mods)
     for name, image, mapf in images[2:]:
         for run_cpi in (cpi, ODIN3_CPI):
             test_link_request_while_streaming("%s, %.2f cycles per instruction" % (name, run_cpi), image, mapf, run_cpi)
+    base, mods = fresh()
+    test_key_sampling(base, mods[-1][1])
+    old, new = ("step 4",) + images[3][1:], ("step 5",) + images[4][1:]
+    test_key_latency(cpi, old, new)
+    test_key_storm(cpi, old, new)
     print("%d checks, %d failed" % (checks, len(failures)))
     sys.exit(1 if failures else 0)
 

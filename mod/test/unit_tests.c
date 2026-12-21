@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
-/* Copied from cerroverb/odin3-controller-mod mod/test/unit_tests.c, decoder cases follow test_legacy(), AYNThorOS/thor-gamepad-mcu 8b3df3f test/test_proto.c */
+/* Copied from the Odin 3 decompile, mod/test; decoder cases follow test_legacy(), AYNThorOS/thor-gamepad-mcu 8b3df3f test/test_proto.c */
 #include <stdint.h>
 #include "../src/recovery/legacy_rx.h"
 #include "../src/recovery/boot_record.h"

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
-/* Ported from AYNThorOS/thor-gamepad-mcu 8b3df3f docs/DESIGN.md section 7, src/system.c, src/main.c, (c) 2026 The ThorOS Project, see LICENSE-ThorOS */
+/* Ported from AYNThorOS/thor-gamepad-mcu 8b3df3f docs/DESIGN.md section 7, src/system.c, src/main.c; (c) 2026 The ThorOS Project, see LICENSE-ThorOS */
 #ifndef RECOVERY_H
 #define RECOVERY_H
 

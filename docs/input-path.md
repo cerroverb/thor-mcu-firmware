@@ -1,4 +1,4 @@
-Input path of the AYN Thor controller MCU firmware (image 09.001.01 of 2025-09-05), from the matching decompile (not published). Addresses are in the image linked at 0x08002800. Values marked "(inference)" are estimates, not measurements. docs/firmware-overview.md has the full description.
+Input path of the AYN Thor controller MCU firmware (image 09.001.01 of 2025-09-05), from the matching decompile in src/. Addresses are in the image linked at 0x08002800. Values marked "(inference)" are estimates, not measurements. docs/firmware-overview.md has the full description.
 
 Chip and build
 - GigaDevice GD32E23x class Cortex-M0, 12 MHz crystal in the library settings, PLL x6 = 72 MHz, AHB and APB at 72 MHz.

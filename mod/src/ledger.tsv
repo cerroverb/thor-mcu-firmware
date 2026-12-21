@@ -1,0 +1,1 @@
+080040b0	36	flash_erase	flash_erase.c	ac6/6.18	-mcpu=cortex-m0 -Os -fshort-enums -fshort-wchar -g

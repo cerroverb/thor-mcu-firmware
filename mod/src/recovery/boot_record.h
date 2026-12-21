@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
-/* Ported from boot_check() and struct noinit, AYNThorOS/thor-gamepad-mcu 8b3df3f src/system.c, (c) 2026 The ThorOS Project, see LICENSE-ThorOS */
+/* Ported from boot_check() and struct noinit, AYNThorOS/thor-gamepad-mcu 8b3df3f src/system.c; (c) 2026 The ThorOS Project, see LICENSE-ThorOS */
 #ifndef BOOT_RECORD_H
 #define BOOT_RECORD_H
 

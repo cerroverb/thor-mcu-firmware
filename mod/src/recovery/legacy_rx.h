@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
-/* Ported from legacy_decode(), AYNThorOS/thor-gamepad-mcu 8b3df3f src/proto.c, (c) 2026 The ThorOS Project, see LICENSE-ThorOS */
+/* Ported from legacy_decode(), AYNThorOS/thor-gamepad-mcu 8b3df3f src/proto.c; (c) 2026 The ThorOS Project, see LICENSE-ThorOS */
 #ifndef LEGACY_RX_H
 #define LEGACY_RX_H
 

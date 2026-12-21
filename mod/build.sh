@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the modified images from mod/src (README.md), never flashes. Adapted from cerroverb/odin3-controller-mod mod/build.sh.
+# Builds the modified Thor images from mod/src (README.md); never flashes. Adapted from the Odin 3 decompile, mod/build.sh.
 set -eu
 TOOLCHAIN=/opt/odin3-mcu-matchcheck/toolchain
 TC=$TOOLCHAIN/ac6/6.18/bin
@@ -7,7 +7,7 @@ KEY=/opt/thor-mcu-answer-key/mcuapp_firmware.bin
 FLAGS="--target=arm-arm-none-eabi -mcpu=cortex-m0 -Os -fshort-enums -fshort-wchar -g"
 STOCK_STACK=2048
 STOCK_SP=0x20001000
-IMAGES="recovery recovery-txdma recovery-txdma-link recovery-txdma-link-stick"
+IMAGES="recovery recovery-txdma recovery-txdma-link recovery-txdma-link-stick recovery-txdma-link-stick-keys"
 cd "$(dirname "$0")"
 
 # compile OBJDIR DEFINES: every src/**/*.c with the build its ledger names (../build/compile.sh)
@@ -74,6 +74,7 @@ build recovery "-DMOD_RECOVERY=1" 1
 build recovery-txdma "-DMOD_RECOVERY=1 -DMOD_TX_DMA=1" 1
 build recovery-txdma-link "-DMOD_RECOVERY=1 -DMOD_TX_DMA=1 -DMOD_LINK_SPEED=1" 1
 build recovery-txdma-link-stick "-DMOD_RECOVERY=1 -DMOD_TX_DMA=1 -DMOD_LINK_SPEED=1 -DMOD_STICK_FAST=1" 1
+build recovery-txdma-link-stick-keys "-DMOD_RECOVERY=1 -DMOD_TX_DMA=1 -DMOD_LINK_SPEED=1 -DMOD_STICK_FAST=1 -DMOD_KEY_FAST=1" 1
 rm -f out/*.bin
 for name in $IMAGES; do
   cp "work/$name/thor.bin" "out/thor-mod-$name.bin"
