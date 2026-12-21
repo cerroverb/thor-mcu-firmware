@@ -1,9 +1,8 @@
 #!/bin/sh
 # Builds the stock image from src/ and compares it with the stock file (docs/BUILD.md).
 set -eu
-ROOT=/opt
-TC=$ROOT/odin3-mcu-matchcheck/toolchain/ac6/6.18/bin
-KEY=$ROOT/thor-mcu-answer-key/mcuapp_firmware.bin
+TC=${TOOLCHAIN:-/opt/odin3-mcu-matchcheck/toolchain}/ac6/6.18/bin
+KEY=${STOCK_FIRMWARE:-/opt/thor-mcu-answer-key/mcuapp_firmware.bin}
 cd "$(dirname "$0")"
 # key function starts and extents (BL and vector targets), for the comparison
 python3 -I ../tools/functions.py "$KEY" > key-functions.txt

@@ -7,7 +7,7 @@ The tools are these.
 - Arm Compiler for Embedded 6.18 (build 22), Linux aarch64, root-owned under /opt/odin3-mcu-matchcheck/toolchain/ac6/6.18 (the path the Odin 3 mod uses). Its include and lib folders equal those of the Arm Compiler 6.18 in Keil MDK 5.37. armclang, armasm, armlink and fromelf are used.
 - GigaDevice GD32E23x firmware library V1.0.0 and startup file V1.0.0 (BSD-3-Clause), part of the decompiled tree.
 - Python 3 for build/compare.py and python-capstone for tools/functions.py. The cmp and sha256sum checks need neither.
-- The stock image, root-owned and read-only, at /opt/thor-mcu-answer-key/mcuapp_firmware.bin. It is only compared against, never used as build input.
+- The stock image, root-owned and read-only, at /opt/thor-mcu-answer-key/mcuapp_firmware.bin. It is only compared against, never used as build input. TOOLCHAIN (the folder holding ac6/6.18/bin) and STOCK_FIRMWARE override both paths for build/link.sh, build/compile.sh, mod/build.sh and mod/test/run_tests.py.
 
 The compiler and linker settings are these.
 

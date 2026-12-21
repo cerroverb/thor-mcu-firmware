@@ -13,6 +13,8 @@ Controller firmware mod for the AYN Thor, and the matching decompile of the stoc
 
 Needs Armada with the rsinput patches 1325 to 1328 (cerroverb/armada-rsinput, branch mcu-update) and the stock /vendor/firmware/mcuapp_firmware.bin (09.001.01, sha256 af2b2d2938cd79f2c14fc574790bb6798fcde9d18e2822e4bf0b8f4f964b9766).
 
+To rebuild the decompile and the images from source instead, set TOOLCHAIN to your Arm Compiler 6.18 folder (holding ac6/6.18/bin) and STOCK_FIRMWARE to your stock file, then run build/link.sh and mod/build.sh (docs/BUILD.md).
+
 ```
 echo "=== build the images from the stock file ==="
 python3 -I patcher/apply_patch.py mcuapp_firmware.bin

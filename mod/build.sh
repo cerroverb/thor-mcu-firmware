@@ -1,9 +1,9 @@
 #!/bin/sh
 # Builds the modified Thor images from mod/src (README.md); never flashes. Adapted from the Odin 3 decompile, mod/build.sh.
 set -eu
-TOOLCHAIN=/opt/odin3-mcu-matchcheck/toolchain
+TOOLCHAIN=${TOOLCHAIN:-/opt/odin3-mcu-matchcheck/toolchain}
 TC=$TOOLCHAIN/ac6/6.18/bin
-KEY=/opt/thor-mcu-answer-key/mcuapp_firmware.bin
+KEY=${STOCK_FIRMWARE:-/opt/thor-mcu-answer-key/mcuapp_firmware.bin}
 FLAGS="--target=arm-arm-none-eabi -mcpu=cortex-m0 -Os -fshort-enums -fshort-wchar -g"
 STOCK_STACK=2048
 STOCK_SP=0x20001000
