@@ -4,6 +4,7 @@ upstream/
 *.bin
 /src/
 mod/src/*
+!mod/src/LICENSE
 !mod/src/include/
 mod/src/include/*
 !mod/src/include/mod_config.h
